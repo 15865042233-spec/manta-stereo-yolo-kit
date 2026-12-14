@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+data/
+versions/
+recordings/
+active.json
+watch-state.json
+.watch*
+.activation.lock
+calibration.npz
