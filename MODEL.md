@@ -1,11 +1,20 @@
 # 随包权重
 
-[inbox/best.pt](inbox/best.pt) 是小黑船 YOLO11n 单类检测权重，类别为 `0 vessel`，输入尺寸为 640×640。权重来自 50 对双目图像人工复核后的补训，选用验收报告指定的第 1 轮权重。
+[inbox/best.pt](inbox/best.pt) 是小黑船 YOLO11n 单类检测权重，类别为 0 vessel。
 
-SHA-256
+## 训练记录
 
-```text
-5fe40a3cc11317114b5f66d6ab65a0a83932e441cae209375903bb8517430952
-```
+- MANTA 批次：zws20261224-193856
+- 训练：两台服务器共 4 张 RTX 4090，100 轮，早停关闭
+- 选用权重：第 6 轮
+- 主开发集：AP50 96.56%，AP50:95 72.65%
+- 跨日期开发集：AP50 100%，AP50:95 68.27%
+- 训练、调参和选模均未使用 63 张留出图
+- 训练输入尺寸：1280×1280
+- Jetson 管线仍按仓库 pipeline.py 的 IMAGE_SIZE=640 生成 TensorRT 引擎，上传后应在目标设备上重新构建并验证引擎
 
-Jetson 首次运行时会由该权重在目标设备上生成 TensorRT 引擎。配置和自动训练方法见 [使用说明](README.md)。
+## SHA-256
+
+69d9cc9d54db1914b7f806ce28a5b7721a61fbd3d550678dc9b7bfee1fdce9f5
+
+完整的已验证 PT/ONNX 检测包见本次 GitHub 发布附件。
