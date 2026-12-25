@@ -18,10 +18,13 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-IMAGE_SIZE = (640, 640)
+IMAGE_SIZE = (1280, 1280)
+INFERENCE_BATCH = 4
 PAIR_SHAPE = (720, 2560, 3)
+SINGLE_SHAPE = (720, 1280, 3)
 VESSEL = {0: "vessel"}
 OPERATIONAL_CONFIDENCE = 0.60
+DARK_THRESHOLD = 62.0
 
 
 def left_image(pair, rotation, stereo=None):
@@ -68,6 +71,76 @@ def digest(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             checksum.update(block)
     return checksum.hexdigest()
+
+
+def _iou(a, b):
+    left = max(a[0], b[0])
+    top = max(a[1], b[1])
+    right = min(a[2], b[2])
+    bottom = min(a[3], b[3])
+    inter = max(0.0, right - left) * max(0.0, bottom - top)
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    return inter / (area_a + area_b - inter)
+
+
+def _dark_enhance(image):
+    """Select one low-light transform for all views of a frame."""
+    brightness = float(image[180:450:4, ::4].mean())
+    if brightness > DARK_THRESHOLD:
+        return image, "none", brightness
+    if brightness < 42.0:
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = cv2.createCLAHE(
+            clipLimit=2.0, tileGridSize=(12, 8)
+        ).apply(lab[:, :, 0])
+        return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR), "clahe", brightness
+    lut = np.uint8((np.arange(256) / 255.0) ** 0.64 * 255)
+    return cv2.LUT(image, lut), "gamma", brightness
+
+
+def inference_views(image):
+    """Build four fixed-size views for one 1280x720 upright eye frame.
+
+    A fixed batch keeps TensorRT at batch four. Dark frames use one selected
+    enhancement branch, avoiding the previous light512 plus night384 fan-out.
+    """
+    if image is None or image.shape != SINGLE_SHAPE or image.dtype != np.uint8:
+        raise ValueError("需要 1280×720 BGR 单目彩色帧")
+    enhanced, enhancement, brightness = _dark_enhance(image)
+    views = [
+        (cv2.copyMakeBorder(enhanced, 280, 280, 0, 0, cv2.BORDER_CONSTANT, value=(114,) * 3),
+         0, -280, 1.0),
+    ]
+    y = 40
+    for x in (0, 320, 640):
+        crop = enhanced[y:y + 640, x:x + 640]
+        views.append((cv2.resize(crop, IMAGE_SIZE, interpolation=cv2.INTER_LINEAR), x, y, .5))
+    assert len(views) == INFERENCE_BATCH
+    return views, enhancement, brightness
+
+
+def _merge_detections(detections, threshold=.50, limit=3):
+    """Merge overlapping full-frame and tiled predictions."""
+    pending = sorted(detections, key=lambda row: -row[4])
+    merged = []
+    while pending and len(merged) < limit:
+        seed = pending.pop(0)
+        group = [seed]
+        keep = []
+        for row in pending:
+            if _iou(seed, row) >= threshold:
+                group.append(row)
+            else:
+                keep.append(row)
+        pending = keep
+        weights = np.asarray([row[4] ** 2 for row in group], dtype=np.float64)
+        boxes = np.asarray([row[:4] for row in group], dtype=np.float64)
+        box = np.average(boxes, axis=0, weights=weights)
+        merged.append((*box.tolist(), float(max(row[4] for row in group))))
+    return sorted(merged, key=lambda row: -row[4])
 
 
 def labeled_images(folder):
@@ -178,20 +251,60 @@ class Detector:
 
         self.model = YOLO(str(path), task="detect")
         self.confidence = confidence
+        self.last_timing = {
+            "views": 0, "enhancement": "none", "brightness": None,
+            "preprocess_ms": 0.0, "inference_ms": 0.0,
+            "postprocess_ms": 0.0, "total_ms": 0.0,
+        }
 
     def __call__(self, image):
-        result = self.model.predict(
-            image, imgsz=IMAGE_SIZE, rect=False, conf=self.confidence, iou=0.55,
-            max_det=3, device=0, verbose=False,
-        )[0]
-        if result.names != VESSEL:
-            raise ValueError(f"推理引擎类别应为 0 vessel，收到 {result.names}")
-        rows = result.boxes.data.cpu().tolist()
-        detections = []
-        for x1, y1, x2, y2, confidence, category in sorted(rows, key=lambda row: -row[4]):
-            if category == 0 and all(map(math.isfinite, (x1, y1, x2, y2, confidence))) and x2 > x1 and y2 > y1:
-                detections.append(((x1, y1, x2, y2), confidence))
-        return detections
+        started = time.perf_counter()
+        views, enhancement, brightness = inference_views(image)
+        preprocess_done = time.perf_counter()
+        results = self.model.predict(
+            [view[0] for view in views], imgsz=IMAGE_SIZE, batch=INFERENCE_BATCH,
+            rect=False, conf=0.001, iou=0.70, max_det=100, device=0, verbose=False,
+        )
+        inference_done = time.perf_counter()
+        if len(results) != len(views):
+            raise ValueError(f"批量推理返回数量异常：期望 {len(views)}，收到 {len(results)}")
+        candidates = []
+        for result, (_, offset_x, offset_y, scale) in zip(results, views, strict=True):
+            if result.names != VESSEL:
+                raise ValueError(f"推理引擎类别应为 0 vessel，收到 {result.names}")
+            for row in result.boxes.data.cpu().tolist():
+                x1, y1, x2, y2, confidence, category = row
+                if category != 0 or not all(map(math.isfinite, row)):
+                    continue
+                box = [x1 * scale + offset_x, y1 * scale + offset_y,
+                       x2 * scale + offset_x, y2 * scale + offset_y]
+                box[0] = max(0.0, min(1280.0, box[0]))
+                box[1] = max(0.0, min(720.0, box[1]))
+                box[2] = max(0.0, min(1280.0, box[2]))
+                box[3] = max(0.0, min(720.0, box[3]))
+                if box[2] <= box[0] or box[3] <= box[1]:
+                    continue
+                # A tile-edge box can be truncated. The full-frame view remains
+                # available, so do not let the partial tile dominate fusion.
+                if scale < 1.0 and (
+                    (offset_x > 0 and box[0] <= offset_x + 3) or
+                    (offset_x + 640 < 1280 and box[2] >= offset_x + 637) or
+                    box[1] <= offset_y + 3 or box[3] >= offset_y + 637
+                ):
+                    continue
+                candidates.append((*box, float(confidence)))
+        fused = _merge_detections(candidates)
+        postprocess_done = time.perf_counter()
+        self.last_timing = {
+            "views": len(views), "enhancement": enhancement,
+            "brightness": round(brightness, 2),
+            "preprocess_ms": round((preprocess_done - started) * 1000, 2),
+            "inference_ms": round((inference_done - preprocess_done) * 1000, 2),
+            "postprocess_ms": round((postprocess_done - inference_done) * 1000, 2),
+            "total_ms": round((postprocess_done - started) * 1000, 2),
+        }
+        return [((x1, y1, x2, y2), score) for x1, y1, x2, y2, score in fused
+                if score >= self.confidence]
 
 
 def release_gpu():
@@ -231,6 +344,10 @@ class ActiveDetector:
                 self.detector = Detector(self.weights.with_suffix(".engine"), OPERATIONAL_CONFIDENCE)
         return self.detector(image)
 
+    @property
+    def last_timing(self):
+        return getattr(self.detector, "last_timing", None)
+
 
 def build_engine(weights):
     import torch
@@ -241,7 +358,7 @@ def build_engine(weights):
     model.model.names = VESSEL.copy()
     model.save(str(weights))
     output = Path(model.export(
-        format="engine", imgsz=IMAGE_SIZE, device=0, batch=1,
+        format="engine", imgsz=IMAGE_SIZE, device=0, batch=INFERENCE_BATCH,
         half=True, dynamic=False, nms=False, workspace=1.0,
     )).resolve()
     target = weights.with_suffix(".engine").resolve()
@@ -376,7 +493,7 @@ def train(args, registry, current, acceptance):
         }, ensure_ascii=False), encoding="utf-8")
         model = load_checkpoint(current)
         model.train(
-            data=str(data), epochs=args.epochs, imgsz=640, batch=args.batch, amp=True,
+            data=str(data), epochs=args.epochs, imgsz=IMAGE_SIZE[0], batch=args.batch, amp=True,
             workers=0, cache=False, val=False, plots=False, device=0,
             project=str(work), name="training", exist_ok=True,
         )
@@ -417,7 +534,8 @@ def preview(args, registry, weights):
             boxes = detect(left)
             box, confidence = boxes[0] if boxes else (None, None)
             distance = measure_box(stereo, pair, box, args.rotate) if box and stereo else None
-            print(json.dumps({"frame": count, "box": box, "confidence": confidence, "range_m": distance}), flush=True)
+            print(json.dumps({"frame": count, "box": box, "confidence": confidence,
+                              "range_m": distance, "timing_ms": detect.last_timing}), flush=True)
             count += 1
             if args.show:
                 if box:
