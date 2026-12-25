@@ -1,6 +1,6 @@
 # 随包权重
 
-[inbox/best.pt](inbox/best.pt) 是小黑船 YOLO11n 单类检测权重，类别为 0 vessel。
+[inbox/best.pt](inbox/best.pt) 是小黑船 YOLO11n 单类检测权重，类别为 0 vessel。当前 Jetson 管线按 1280 输入构建 TensorRT FP16 引擎。
 
 ## 训练记录
 
@@ -11,7 +11,10 @@
 - 跨日期开发集：AP50 100%，AP50:95 68.27%
 - 训练、调参和选模均未使用 63 张留出图
 - 训练输入尺寸：1280×1280
-- Jetson 管线仍按仓库 pipeline.py 的 IMAGE_SIZE=640 生成 TensorRT 引擎，上传后应在目标设备上重新构建并验证引擎
+- Jetson 管线使用 IMAGE_SIZE=1280 和静态 batch 4，上传后应在目标设备上重新构建并验证引擎
+- 每帧使用一个整图和三个 640×640 重叠切片，四个视图合并成一个 batch
+- 暗光场景只选择 CLAHE 或 gamma 其中一种增强，避免同时运行两套暗光分支
+- 识别输出包括原图坐标框、置信度和 timing_ms 分阶段耗时
 
 ## SHA-256
 

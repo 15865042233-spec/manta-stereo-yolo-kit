@@ -11,6 +11,30 @@ import pipeline
 
 
 class PipelineTests(unittest.TestCase):
+    def test_inference_views_keep_fixed_batch_and_select_one_dark_branch(self):
+        bright = np.full((720, 1280, 3), 100, dtype=np.uint8)
+        views, enhancement, brightness = pipeline.inference_views(bright)
+        self.assertEqual(len(views), pipeline.INFERENCE_BATCH)
+        self.assertEqual(enhancement, "none")
+        self.assertGreater(brightness, pipeline.DARK_THRESHOLD)
+        self.assertTrue(all(view.shape == (1280, 1280, 3) for view, *_ in views))
+
+        dark = np.full((720, 1280, 3), 30, dtype=np.uint8)
+        views, enhancement, brightness = pipeline.inference_views(dark)
+        self.assertEqual(len(views), pipeline.INFERENCE_BATCH)
+        self.assertIn(enhancement, {"clahe", "gamma"})
+        self.assertLess(brightness, pipeline.DARK_THRESHOLD)
+
+    def test_merge_detections_returns_original_coordinate_box(self):
+        merged = pipeline._merge_detections([
+            (10.0, 10.0, 30.0, 30.0, 0.8),
+            (11.0, 11.0, 31.0, 31.0, 0.7),
+            (100.0, 100.0, 120.0, 120.0, 0.9),
+        ])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0][4], 0.9)
+        self.assertTrue(10.0 <= merged[1][0] <= 11.0)
+
     def test_upright_left_does_not_use_right_eye(self):
         pair = np.zeros((720, 2560, 3), dtype=np.uint8)
         pair[0, 0] = (10, 20, 30)
